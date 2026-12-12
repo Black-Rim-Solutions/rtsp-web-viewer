@@ -180,9 +180,9 @@ async function wsAllowed(url) {
 }
 
 /* ---------- proxy ---------- */
-function proxyHTTP(req, res) {
+function proxyHTTP(req, res, extraHeaders = {}) {
   const up = http.request({...UPSTREAM, method: req.method, path: req.url, headers: req.headers}, upRes => {
-    res.writeHead(upRes.statusCode, upRes.headers);
+    res.writeHead(upRes.statusCode, {...upRes.headers, ...extraHeaders});
     upRes.pipe(res);
   });
   up.on('error', () => { if (!res.headersSent) res.writeHead(502); res.end('go2rtc is not reachable'); });
@@ -241,7 +241,10 @@ async function handle(req, res, listener) {
     }
   }
   // Static page files, plus HLS playlists/segments (the player's fallback on older iOS)
-  if (isRead(req) && (STATIC_FILES.has(url.pathname) || url.pathname.startsWith('/api/hls/'))) return proxyHTTP(req, res);
+  // go2rtc sends page files without Cache-Control, so browsers (phones especially) could keep running
+  // an old app.js for days. no-cache = revalidate every load; unchanged files cost only a 304.
+  if (isRead(req) && STATIC_FILES.has(url.pathname)) return proxyHTTP(req, res, {'cache-control': 'no-cache'});
+  if (isRead(req) && url.pathname.startsWith('/api/hls/')) return proxyHTTP(req, res);
   return url.pathname.startsWith('/api/') ? text(res, 403, 'Forbidden') : text(res, 404, 'Not found');
 }
 

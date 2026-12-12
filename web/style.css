@@ -83,7 +83,9 @@ body {
   background: #000; border: 1px solid var(--line); border-radius: var(--radius);
   cursor: zoom-in;
 }
-.tile cam-stream, .focus-stage cam-stream { position: absolute; inset: 0; display: block; }
+/* pointer-events: none: taps go to the tile, and touches never land on a <video>. iOS Safari's own video
+   gesture handling can hold up a swipe that starts on a video while the page is busy loading streams. */
+.tile cam-stream, .focus-stage cam-stream { position: absolute; inset: 0; display: block; pointer-events: none; }
 cam-stream video { object-fit: contain; background: #000; }
 
 .overlay {

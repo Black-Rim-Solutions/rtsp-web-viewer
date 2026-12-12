@@ -6,6 +6,7 @@ class CamStream extends VideoRTC {
     super();
     this.mode = 'webrtc,mse,hls,mjpeg'; // lowest latency first, fall back automatically
     this.media = 'video,audio';
+    this.firstFrameMs = CamStream.FIRST_FRAME_MS;
   }
 
   oninit() {
@@ -34,7 +35,7 @@ class CamStream extends VideoRTC {
       if (idle > 3000 && this.state === 'live') this.setState('reconnecting');
       const limit = this.playedThisConn
         ? CamStream.STALL_MS
-        : Math.min(CamStream.FIRST_FRAME_MS * (1 + this.failedAttempts * 0.5), 45000);
+        : Math.min(this.firstFrameMs * (1 + this.failedAttempts * 0.5), 45000);
       if (idle > limit) {
         console.warn(`[tapo] no video for ${Math.round(idle / 1000)}s, reconnecting`, this.wsURL);
         if (!this.playedThisConn) this.failedAttempts++;
@@ -88,7 +89,7 @@ class CamStream extends VideoRTC {
     this.dispatchEvent(new CustomEvent('cam:' + type, {detail}));
   }
 }
-CamStream.FIRST_FRAME_MS = 15000; // no first frame within this -> retry (Tapo can take ~10 s to answer)
+CamStream.FIRST_FRAME_MS = 15000; // grid tiles: no first frame within this -> retry (all cams start at once)
 CamStream.STALL_MS = 30000;       // frames stopped -> give go2rtc's own camera reconnect this long first
 customElements.define('cam-stream', CamStream);
 
@@ -116,9 +117,11 @@ function groupStreams(names) {
   return [...cams.values()];
 }
 
-function makePlayer(src, {onState, onMode, onError}) {
+function makePlayer(src, {onState, onMode, onError}, {firstFrameMs, reconnectMs} = {}) {
   const p = document.createElement('cam-stream');
   p.background = true; // keep streaming when the tab is hidden (go2rtc default would pause)
+  if (firstFrameMs) p.firstFrameMs = firstFrameMs;
+  if (reconnectMs) p.RECONNECT_TIMEOUT = reconnectMs; // VideoRTC's minimum gap between socket reconnects
   p.addEventListener('cam:connecting', () => onState('connecting'));
   p.addEventListener('cam:reconnecting', () => onState('reconnecting'));
   p.addEventListener('cam:live', () => { onState('live'); onError(''); });
@@ -176,6 +179,7 @@ function buildTile(cam) {
     onError: e => $('.err-msg', tile).textContent = e,
   });
   tile.prepend(player);
+  cam.tile = tile; cam.player = player; // the focus view borrows this player as its instant preview
 
   tile.addEventListener('click', e => {
     const act = e.target.closest('[data-act]')?.dataset.act;
@@ -189,29 +193,75 @@ function buildTile(cam) {
 }
 
 /* ---------- focus (HD) view ---------- */
+// Opening a camera shows its SD picture at once: the tile's own player is moved over (it keeps its
+// connection, so no new stream and no wait). HD starts underneath and takes over once frames really
+// play; if HD never comes, SD simply stays. On close the borrowed player goes back to its tile.
 const focus = $('#focus');
-let focusPlayer = null, focusCam = null;
+const stage = $('.focus-stage', focus);
+// HD needs only ~0.3-4 s when it works, so a stalled attempt is retried quickly instead of after 15-30 s.
+const FOCUS_TIMING = {firstFrameMs: 6000, reconnectMs: 3000};
+let focusPlayer = null, focusCam = null, focusMode = '';
+let preview = null; // {player, tile, muted}: the borrowed SD tile player, while it is shown
+
+const hasHD = cam => cam.hd !== cam.sd;
+function updateFocusBar() {
+  $('.focus-title', focus).textContent = focusCam.name +
+    (!hasHD(focusCam) ? '' : preview ? ' · SD, loading HD…' : ' · HD');
+  $('.focus-mode', focus).textContent = preview && hasHD(focusCam) ? 'SD' : focusMode;
+}
+const shownPlayer = () => preview?.player || focusPlayer;
+
+/** Puts the borrowed player back in its tile, as it was. Returns whether its sound was on. */
+function returnPreview() {
+  if (!preview) return false;
+  const {player, tile, muted} = preview;
+  preview = null;
+  const soundOn = player.video ? !player.video.muted : false;
+  if (player.video) player.video.muted = muted;
+  tile.prepend(player); // connectedCallback seeks to the live edge and resumes play
+  return soundOn;
+}
 
 function openFocus(cam) {
   closeFocus();
-  focusCam = cam;
-  $('.focus-title', focus).textContent = cam.name + (cam.hd !== cam.sd ? ' · HD' : '');
-  $('.focus-mode', focus).textContent = '';
+  focusCam = cam; focusMode = '';
   $('[data-act="mute"]', focus).textContent = '🔇';
-  focusPlayer = makePlayer(cam.hd, {
-    onState: () => {}, onError: () => {},
-    onMode: m => $('.focus-mode', focus).textContent = m,
-  });
-  $('.focus-stage', focus).appendChild(focusPlayer);
+  if (cam.player) {
+    preview = {player: cam.player, tile: cam.tile, muted: cam.player.video?.muted ?? true};
+    if (cam.player.video) cam.player.video.muted = true;
+  }
+  if (hasHD(cam) || !preview) {
+    const hd = makePlayer(cam.hd, {
+      onState: s => { if (s === 'live' && hd === focusPlayer && preview) handOver(); },
+      onError: () => {},
+      onMode: m => { if (hd === focusPlayer) { focusMode = m; updateFocusBar(); } },
+    }, FOCUS_TIMING);
+    focusPlayer = hd;
+    stage.appendChild(hd);
+  }
+  if (preview) stage.appendChild(preview.player); // later sibling = drawn on top of HD until it plays
+  updateFocusBar();
   focus.hidden = false;
   history.pushState({focus: cam.id}, '', '#' + cam.id);
 }
 
+/** HD is playing: carry the sound setting over and give the SD player back to its tile. */
+function handOver() {
+  if (returnPreview() && focusPlayer.video) {
+    focusPlayer.video.muted = false;
+    focusPlayer.video.play().catch(() => {});
+  }
+  updateFocusBar();
+}
+
 function closeFocus(fromHistory = false) {
-  if (!focusPlayer) return;
+  if (!focusCam) return;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-  focusPlayer.ondisconnect(); // background players don't auto-disconnect when removed
-  focusPlayer.remove();
+  returnPreview();
+  if (focusPlayer) {
+    focusPlayer.ondisconnect(); // background players don't auto-disconnect when removed
+    focusPlayer.remove();
+  }
   focusPlayer = focusCam = null;
   focus.hidden = true;
   if (!fromHistory && location.hash) history.back();
@@ -220,8 +270,8 @@ function closeFocus(fromHistory = false) {
 focus.addEventListener('click', e => {
   const act = e.target.closest('[data-act]')?.dataset.act;
   if (act === 'close') closeFocus();
-  else if (act === 'mute') toggleMute(focusPlayer, e.target);
-  else if (act === 'snap') snapshot(focusPlayer, focusCam.name + '_HD');
+  else if (act === 'mute') toggleMute(shownPlayer(), e.target);
+  else if (act === 'snap') snapshot(shownPlayer(), focusCam.name + (preview || !hasHD(focusCam) ? '' : '_HD'));
   else if (act === 'full') (document.fullscreenElement ? document.exitFullscreen() : focus.requestFullscreen?.())?.catch?.(() => {});
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && !document.fullscreenElement) closeFocus(); });

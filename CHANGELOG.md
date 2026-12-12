@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+### Changed
+- Opening a camera is instant: the full view shows the SD picture right away and switches to HD as
+  soon as HD is playing (if HD never arrives, SD stays).
+- A stalled HD start is retried after 6 s instead of 15–30 s.
+
+### Fixed
+- On phones, swiping to scroll could stall while streams were loading (touches started on a video).
+- Browsers revalidate the page files on every load, so updates reach phones right away instead of an
+  old cached `app.js` lingering.
+
 ## [1.1.0] - 2026-12-05
 ### Added
 - **Tailscale mode** (`scripts/tailscale-mode.sh on`): no viewer passwords. `tailscale serve` provides
